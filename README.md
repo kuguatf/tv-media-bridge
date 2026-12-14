@@ -21,4 +21,6 @@
 - [`docs/adr/`](docs/adr) — 决策记录
 - [`GLOSSARY.md`](GLOSSARY.md) — 术语表（写代码、写文档都沿用这里的词）
 
-一次性原型在 `prototype/dav-m3u-contract-check` 分支，仅作取证，不进主分支。
+## 验证方式
+
+设计里的协议契约（WebDAV 子集、`Range`、频道去重、快照降级）在落地前用一个一次性 Python 原型跑过，发现并修掉了四个跨层缺陷（`PROPFIND` body 未读干净、`#EXTINF` 名字解析、去重键退化为空、`tvg-id`/名字两套命名空间）。结论已写进 `docs/design.md` 的「契约细节」与 ADR 0005，原型本身是一次性代码，不随仓库维护。
