@@ -1,0 +1,122 @@
+package com.kuguatf.tvmediabridge.dav
+
+import com.kuguatf.tvmediabridge.cloud.CloudProvider
+import com.kuguatf.tvmediabridge.cloud.RemoteEntry
+
+/**
+ * 一个**挂载点** 的运行时绑定：配置 + 它的 provider。
+ * [name] 是虚拟路径的一级目录名（如 "quark"、"jianguoyun"）。
+ */
+data class Mount(
+    val name: String,
+    val provider: CloudProvider,
+)
+
+/**
+ * 把多个 [Mount] 拼成一棵虚拟目录树：`/dav/<mount>/...`。
+ *
+ * 关键约束（spec 用户故事 33 / ADR 0006 的精神）：**单个挂载点拉取失败，
+ * 不能拖垮根目录或其它挂载点**——失败的挂载点在根里仍列出，只是进它的时候
+ * 返回可诊断的错误体。
+ */
+class VirtualFs(
+    private val mounts: List<Mount>,
+) {
+
+    /** 根目录 `/dav/` 的子条目 = 所有挂载点（即便 provider 已失效也列出）。 */
+    fun rootEntries(): List<RemoteEntry> = mounts.map {
+        RemoteEntry(
+            name = it.name,
+            ref = it.name,
+            isDir = true,
+            size = 0,
+            modifiedAt = 0,
+        )
+    }
+
+    /**
+     * 列出 `/dav/<mount>/<path>/` 的子条目。
+     *
+     * @return 成功返回条目列表；挂载点不存在返回 [LookupError.NotFound]；
+     *         provider 抛错返回 [LookupError.Upstream]。
+     */
+    suspend fun list(path: DavPath): Result {
+        val mount = mounts.firstOrNull { it.name == path.mount }
+            ?: return Result.Error(LookupError.NotFound("挂载点不存在: ${path.mount}"))
+
+        return runCatching {
+            val folderRef = if (path.innerPath.isBlank()) "0" else path.innerPath
+            mount.provider.list(folderRef)
+        }.fold(
+            onSuccess = { Result.Ok(it) },
+            onFailure = { Result.Error(LookupError.Upstream(it)) },
+        )
+    }
+
+    /** 取单条元信息（用于 Depth:0 或 HEAD）。 */
+    suspend fun stat(path: DavPath): Result {
+        val mount = mounts.firstOrNull { it.name == path.mount }
+            ?: return Result.Error(LookupError.NotFound("挂载点不存在: ${path.mount}"))
+        return runCatching {
+            mount.provider.stat(path.innerPath)
+        }.fold(
+            onSuccess = { Result.Ok(listOf(it)) },
+            onFailure = { Result.Error(LookupError.Upstream(it)) },
+        )
+    }
+
+    /** 解析一个文件为可播放目标（GET 文件时 302 直连用）。 */
+    suspend fun resolve(path: DavPath): ResolveResult {
+        val mount = mounts.firstOrNull { it.name == path.mount }
+            ?: return ResolveResult.Error(LookupError.NotFound("挂载点不存在: ${path.mount}"))
+        return runCatching {
+            ResolveResult.Ok(mount.provider.resolve(path.innerPath))
+        }.getOrElse { ResolveResult.Error(LookupError.Upstream(it)) }
+    }
+
+    sealed interface ResolveResult {
+        data class Ok(val target: com.kuguatf.tvmediabridge.cloud.StreamTarget) : ResolveResult
+        data class Error(val error: LookupError) : ResolveResult
+    }
+
+    sealed interface Result {
+        data class Ok(val entries: List<RemoteEntry>) : Result
+        data class Error(val error: LookupError) : Result
+    }
+
+    sealed interface LookupError {
+        data class NotFound(val message: String) : LookupError
+        data class Upstream(val cause: Throwable) : LookupError
+    }
+}
+
+/**
+ * 解析后的 WebDAV 虚拟路径。`/dav/<mount>/<inner/path>`。
+ * 例：`/dav/jianguoyun/电视剧/xx.mp4` → mount="jianguoyun", innerPath="电视剧/xx.mp4"
+ */
+data class DavPath(
+    val mount: String,
+    val innerPath: String,
+) {
+    companion object {
+        /**
+         * 把 `/dav/...` 的 URL path 解析成 [DavPath]。
+         * 返回 null 表示 `/dav/` 根（无子路径）。
+         */
+        fun fromUrlPath(urlPath: String): DavPath? {
+            val trimmed = urlPath.trim('/')
+            // trimmed = "dav" → 根
+            // trimmed = "dav/mount" → mount 根目录
+            // trimmed = "dav/mount/a/b" → mount 的 a/b
+            if (!trimmed.startsWith("dav")) return null
+            val rest = trimmed.removePrefix("dav").trim('/')
+            if (rest.isEmpty()) return null
+            val slash = rest.indexOf('/')
+            return if (slash == -1) {
+                DavPath(mount = rest, innerPath = "")
+            } else {
+                DavPath(mount = rest.substring(0, slash), innerPath = rest.substring(slash + 1))
+            }
+        }
+    }
+}
