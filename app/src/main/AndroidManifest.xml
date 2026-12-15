@@ -18,6 +18,8 @@
 
     <application
         android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="电视媒体桥"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
@@ -49,6 +51,10 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <!-- 应用更新完成后自启，覆盖首次安装未手动启动的场景 -->
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <!-- 网络恢复兜底：仅在已配置过 autoStartOnBoot 时才会真正拉起 -->
+                <action android:name="android.net.conn.CONNECTIVITY_CHANGE" />
             </intent-filter>
         </receiver>
     </application>

@@ -68,9 +68,9 @@
 
 ## Implementation Decisions
 
-**模块**（入库时按此划分，见 `docs/design.md`）：`service`（前台服务、开机自启、线程池）、`config`（单 JSON 原子读写）、`http`（NanoHTTPD 装配、路由、认证、错误体）、`dav`（只读 WebDAV 子集 + `Range` + 虚拟目录树）、`playlist`（拉取、解析、去重、快照、写出）、`admin`（配置读写 API）、`cloud`（网盘抽象：通用 WebDAV 与夸克）。
+**模块**（入库时按此划分，见 `docs/design.md`）：`service`（前台服务、开机自启、线程池）、`config`（单 JSON 读写）、`http`（NanoHTTPD 装配、路由、认证、错误体、`/admin` 页）、`dav`（只读 WebDAV 子集 + `Range` + 虚拟目录树）、`playlist`（拉取、解析、去重、快照、写出）、`cloud`（网盘抽象：通用 WebDAV 与夸克；`cloud/yangshipin` 为内置央视频源）。实际没有独立的 `admin/` 包——配置读写 API 在 `http/HttpServer` + `service/MediaBridgeService.saveConfigFromForm`。
 
-**对外契约**：一个 HTTP server、一个端口（默认 8080）、四个前缀：`/` 状态页（匿名）、`/admin/*`（必须认证）、`/dav/**`（认证可关）、`/playlist/all.m3u`（匿名）、`/relay?u=`（仅当订阅源开启转发时出现在清单里）。
+**对外契约**：一个 HTTP server、一个端口（默认 8080）。当前实现的前缀见 [HttpServer.kt route()](../app/src/main/java/com/kuguatf/tvmediabridge/http/HttpServer.kt#L46-L116)：`/` 状态页（匿名）、`/admin/*`（必须认证）、`/dav/**`（认证可关）、`/playlist/all.m3u`（匿名）、`/ysp/<id>`（央视频内置源 302）、`/logo/<id>`（台标 302）、`/epg.xml`（XMLTV 节目单）。`/relay?u=` **从未实现**——订阅源 `relay` 字段只记录不生效（见 [Config.kt](../app/src/main/java/com/kuguatf/tvmediabridge/config/Config.kt#L11)）。
 
 **网盘接口**只吐三种东西，直连与代理的差别不进入 provider：
 
@@ -100,21 +100,24 @@ interface CloudProvider {
 
 **清单降级**：解析出 ≥1 个频道才算刷新成功；成功即落地快照；失败继续供旧快照并记录「上次成功刷新时间」，不返回空清单、不返回 `503`。
 
-**配置**：单个 JSON 文件（挂载点、凭据、订阅源、端口、代理开关、转发开关、密码），写入用「临时文件 + rename」保证原子。
+**配置**：单个 JSON 文件（挂载点、凭据、订阅源、端口、代理开关、转发开关、密码），直接写目标文件（[Files.kt writeAtomically](../app/src/main/java/com/kuguatf/tvmediabridge/util/Files.kt#L6-L9)——不用临时文件+rename，兼容海信 TV 的文件系统缺陷）。
 
 **常驻**：`foregroundServiceType="specialUse"`（`dataSync` 在 targetSdk 35 后有 24 小时累计 6 小时上限）；`BOOT_COMPLETED` 自启，但 Android 12+ 禁止后台启动前台服务，首装仍需手动启动一次并在 UI 中明说。
 
-**HTTP 层**：NanoHTTPD，固定大小线程池（建议 16），`Range`/`206`/`Content-Range` 自行实现。
+**HTTP 层**：NanoHTTPD 2.3.1，当前用默认 runner（每连接一线程）；`Range`/`206`/`Content-Range` 自行实现（见 [StreamProxy.kt](../app/src/main/java/com/kuguatf/tvmediabridge/dav/StreamProxy.kt)）。
 
 ## Testing Decisions
 
-**什么算好测试**：只测对外可观察行为——HTTP 请求进去、状态码/头/体出来；纯函数输入输出。不断言内部方法调用、不 mock 自己的类、不为测试暴露私有状态。协议类断言尤其要按「真实客户端会怎么问」来写（同一个 keep-alive 连接连续多个请求、带 body 的 `PROPFIND`、带 `Range` 的 `GET`）。
+**什么算好测试**（设计意图）：只测对外可观察行为——HTTP 请求进去、状态码/头/体出来；纯函数输入输出。不断言内部方法调用、不 mock 自己的类、不为测试暴露私有状态。协议类断言尤其要按「真实客户端会怎么问」来写（同一个 keep-alive 连接连续多个请求、带 body 的 `PROPFIND`、带 `Range` 的 `GET`）。
 
-**接缝一（唯一功能级接缝）：服务装配根。** 从一个组装点注入假的 `CloudProvider` 与假 `HttpFetcher`，然后起真实 NanoHTTPD 在随机端口，用真实 HTTP 客户端打整条链路。覆盖：路由与认证、`PROPFIND`/`207`/`Depth`、`Range`→`206`、`416`、直连 302 与代理分流、单挂载点 `502` 隔离、根目录仍列出失效挂载点、清单快照降级。不按模块分接缝——原型暴露的四个缺陷全是跨层的，分层 mock 只会让它们继续漏。
+**接缝一（未实现）：服务装配根。** 设计上从一个组装点注入假的 `CloudProvider` 与假 `HttpFetcher`，起真实 NanoHTTPD 在随机端口，用真实 HTTP 客户端打整条链路。覆盖目标：路由与认证、`PROPFIND`/`207`/`Depth`、`Range`→`206`、`416`、直连 302 与代理分流、单挂载点 `502` 隔离、根目录仍列出失效挂载点、清单快照降级。**当前代码里没有这套测试**——`app/src/test/` 下只有纯函数单测，HTTP 行为靠真机/手工 curl 验证。
 
-**接缝二（纯函数，不做 mock）**：`parseM3u`、`normalizeName`、`mergeChannels` 直接进直接出。回归用例必须包含原型里的四个缺陷：名字带逗号、名字解析失败不得产生空键、`CCTV-1`(带 id) 与 `CCTV1`(不带 id) 必须归并、同键第 4 条被截断。
+**接缝二（已落地）：纯函数单测。** 现有 6 个测试文件（[test/](../app/src/test/java/com/kuguatf/tvmediabridge/)）：
+- [ChannelIdentityTest.kt](../app/src/test/java/com/kuguatf/tvmediabridge/playlist/ChannelIdentityTest.kt) — `normalizeName` / `mergeChannels` 两趟归并，含「同键第 4 条被截断」「完全重复 URL 丢弃」等用例
+- [M3uParserTest.kt](../app/src/test/java/com/kuguatf/tvmediabridge/playlist/M3uParserTest.kt) / [M3uWriterTest.kt](../app/src/test/java/com/kuguatf/tvmediabridge/playlist/M3uWriterTest.kt) — `#EXTINF` 解析与写出往返
+- [YspApiTest.kt](../app/src/test/java/com/kuguatf/tvmediabridge/cloud/yangshipin/YspApiTest.kt) / [YspCKeyTest.kt](../app/src/test/java/com/kuguatf/tvmediabridge/cloud/yangshipin/YspCKeyTest.kt) / [YspChannelsTest.kt](../app/src/test/java/com/kuguatf/tvmediabridge/cloud/yangshipin/YspChannelsTest.kt) — 相对路径补全、TEA 签名、频道表
 
-**先写测试的三处**：`normalizeName`、`#EXTINF` 解析、频道身份归并——它们决定清单是否可用，且都是纯函数，没有理由不先写。
+**先写测试的三处**（已完成）：`normalizeName`、`#EXTINF` 解析、频道身份归并。
 
 **既有先例**：无，绿地项目。唯一可参照的是 `prototype/dav_m3u_prototype.py` 里的协议行为与边界用例。
 
@@ -123,7 +126,7 @@ interface CloudProvider {
 - WebDAV 写入（`PUT`/`MKCOL`/`MOVE`/`COPY`/`DELETE`/`LOCK`）——只读挂载，上传走管理页
 - DLNA/UPnP、SMB、NFS 端点
 - 播放器功能本身（解码、播放、字幕、EPG 渲染）
-- EPG（xmltv）生成与节目单抓取；仅保留 `tvg-id` 透传
+- ~~EPG（xmltv）生成与节目单抓取；仅保留 `tvg-id` 透传~~ **已落地**：[YspEpg.kt](../app/src/main/java/com/kuguatf/tvmediabridge/cloud/yangshipin/YspEpg.kt) 从央视频 protobuf 接口拉今天+明天节目单，输出 XMLTV，m3u 头注入 `x-tvg-url`。
 - 失效频道主动探测（持续占用 CPU，与低功耗常驻目标冲突）
 - 夸克以外的国内网盘（百度、115、天翼、阿里）
 - 多用户、多权限、访客账号
@@ -133,7 +136,7 @@ interface CloudProvider {
 ## Further Notes
 
 - 里程碑按 `docs/design.md` 的 M1–M4 推进，M1 的验收是「电视上 VLC 打开清单地址能出频道并播」，M2 的验收必须用 Kodi 真机点进两级目录（curl 测不出 `PROPFIND` body 那类问题）。
-- 未决：`/dav` 的 Basic auth 默认开还是默认关。倾向默认开（随机密码），但会让 Kodi 首连失败时难以归因，需在 M2 前定。
+- ~~未决：`/dav` 的 Basic auth 默认开还是默认关。~~ **已决**：默认开（`webdavAuthEnabled=true`，见 [Config.kt](../app/src/main/java/com/kuguatf/tvmediabridge/config/Config.kt#L38)），管理页可关。
 - 本机没有可用 JDK / Android SDK / 电视盒，构建与真机验收需要一个具备 Android 工具链的环境。
 - 夸克直链的 `Range` 行为未实测；不支持则该挂载点必须强制代理模式。
 - 夸克 Cookie 会周期性失效，「过期」是常态功能而非缺陷，管理页必须有显式的失效状态与一键更新。

@@ -1,0 +1,5 @@
+id	hypothesis	change	before	after	delta	regression	keep_or_rollback
+E01	126 个串行 HTTP 请求是瓶颈	Semaphore(8) 并发拉取，latch 等齐	14.786s P95	3.226s P95	-78.2%	tests green, programmes=5047 不变	KEEP
+E02	/epg.xml 无服务端缓存，每次都重拉 126 次	@Volatile 内存缓存 XML，TTL 1h	3.226s P95	2.903s P95	-10%（P95）；median 1.130s→0.138s -88%	tests green, programmes=5047 不变	KEEP
+E03	冷启动 4s 是首次请求触发拉取	服务启动后 delay(5s) 后台预热 generateXmlTv()	2.903s P95	0.241s P95	-91.7%；冷启动 run1 4.05s→0.13s -96.8%	tests green, programmes=5047 不变	KEEP
+E04	缓存过期后下个请求要等 4s 拉取	Stale-while-revalidate：过期立即返回旧值+daemon 线程后台刷新	isRefreshing 防并发	0.241s P95	0.240s P95	0%（P95 不变，因为正常路径本来就在缓存内）	tests green, programmes=5047 不变	KEEP（防御性）

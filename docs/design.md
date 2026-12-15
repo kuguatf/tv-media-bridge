@@ -16,29 +16,42 @@ Android TV 盒子上的常驻**服务进程**，对外只暴露一个端口、�
 
 | 方法                                | 路径                  | 认证        | 说明                               |
 | --------------------------------- | ------------------- | --------- | -------------------------------- |
-| `GET`                             | `/`                 | 无         | 状态页：运行状态、IP、端口、二维码、随机密码、上次成功刷新时间 |
-| `*`                               | `/admin/*`          | Basic     | **管理页**：挂载点、凭据、订阅源、开关、手动刷新       |
+| `GET`                             | `/`                 | 无         | 状态页：运行状态、IP、端口、随机密码、上次成功刷新时间、WebDAV/清单地址 |
+| `*`                               | `/admin/*`          | Basic     | **管理页**：挂载点、凭据、订阅源、开关、手动刷新（HTML + JSON API） |
 | `OPTIONS` `PROPFIND` `GET` `HEAD` | `/dav/**`           | Basic（可关） | 只读 WebDAV；`/dav/<挂载点>/...`       |
-| `GET`                             | `/playlist/all.m3u` | 无         | **聚合清单**，`UTF-8`，失败时供快照          |
-| `GET`                             | `/relay?u=`         | 无         | 仅当订阅源开启转发时出现在清单里                 |
+| `GET`                             | `/playlist/all.m3u` | 无         | **聚合清单**，`UTF-8`，失败时供快照；`x-tvg-url` 指向本机 `/epg.xml` |
+| `GET/HEAD`                        | `/ysp/<id>`         | 无         | 内置央视频道：动态取票后 302 到真实 m3u8 |
+| `GET/HEAD`                        | `/logo/<id>`        | 无         | 台标：302 到央视频 CDN（`max-age=86400`） |
+| `GET/HEAD`                        | `/epg.xml`          | 无         | XMLTV 节目单（今天+明天，1h SWR 缓存） |
+
+> `/relay?u=` **从未实现**：早期设计里"订阅源转发"的占位端点，当前代码无此路由，`relay` 配置字段只记录不生效。
 
 ## 模块边界
 
 
 
 ```
-service/   ServiceLifecycle   前台服务、BOOT_COMPLETED、通知、线程池 runner
-config/    ConfigStore        config.json 原子读写（临时文件 + rename）
-http/      HttpServer         NanoHTTPD 装配、路由、Basic auth、错误体
-dav/       DavHandler         PROPFIND/OPTIONS/GET/HEAD、XML multistatus、Range
-           VirtualFs          挂载点 -> 目录树；单点失败不拖垮根
-playlist/  PlaylistAggregator 拉取、解析、去重、快照落地
-           M3uWriter          #EXTM3U 输出，保留 tvg-*
-admin/     AdminApi           配置读写、凭据更新、手动刷新、诊断
-cloud/     CloudProvider      网盘抽象（见下）
-           WebDavProvider     通用 WebDAV 源
-           QuarkProvider      Cookie 凭据 + web 接口
+service/   MediaBridgeService   前台服务、BOOT_COMPLETED、通知、刷新循环
+           BootReceiver         开机/更新/网络恢复自启
+config/    ConfigStore          config.json 读写（直接写目标文件，兼容海信 TV）
+http/      HttpServer           NanoHTTPD 装配、路由、Basic auth、错误体
+           StatusPage           / 状态页 HTML
+           AdminPage            /admin 管理页 HTML
+dav/       DavHandler           PROPFIND/OPTIONS/GET/HEAD
+           VirtualFs            挂载点 -> 目录树；单点失败不拖垮根
+           StreamProxy          代理流转发 + Range 透传
+playlist/  PlaylistAggregator   拉取、解析、去重、快照落地
+           PlaylistRepository   快照存取（5MB 上限）
+           M3uWriter            #EXTM3U 输出，保留 tvg-*
+           ChannelIdentity      normalizeName / mergeChannels（两趟归并）
+cloud/     CloudProvider        网盘抽象
+           WebDavProvider       通用 WebDAV 源
+           QuarkProvider        Cookie 凭据 + web 接口
+           yangshipin/          YspApi（取票）/ YspChannels（63 频道表）
+                                YspCKey（TEA 签名）/ YspEpg（XMLTV）
 ```
+
+> 早期设计里的 `admin/ AdminApi` 包从未独立存在——配置读写 API 实际在 `http/HttpServer` + `service/MediaBridgeService.saveConfigFromForm`。
 
 ## 关键接口
 
@@ -120,7 +133,7 @@ data class Channel(
 
 * **夸克改接口 / 风控**：Cookie 方案必然周期性失效，必须有显式状态与一键更新，不能让用户猜。
 
-* **NanoHTTPD 线程模型**：4K 代理流独占一个线程，线程池需固定且够大（建议 16），并发压测是 M3 的一部分。
+* **NanoHTTPD 线程模型**：当前用默认 runner（每连接一线程），4K 代理流会独占该线程；一旦发现管理页/清单请求被长流饿死，再考虑换成固定线程池 runner（具体大小未实测，未定）。
 
 * **国产 ROM 后台清理**：不投入保活对抗，改为管理页真实反映「是否在运行」。
 

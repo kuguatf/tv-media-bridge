@@ -27,17 +27,24 @@ class ConfigStore(private val dir: File) {
     @Synchronized
     fun load(): Config {
         cached?.let { return it }
-        val loaded = if (file.exists()) {
+        val fileExists = file.exists()
+        val loaded = if (fileExists) {
             runCatching { json.decodeFromString<Config>(file.readText()) }.getOrNull()
         } else {
             null
         }
         val config = when {
+            // 首次运行：文件不存在，生成随机密码
+            loaded == null && !fileExists -> Config(password = randomPassword())
+            // 文件存在但 JSON 损坏：用临时默认配置让 app 能跑，但【不落盘覆盖】损坏文件
+            // 保留磁盘上的坏文件作为证据，用户可事后手动恢复；避免静默丢 mounts/auth 等设置
             loaded == null -> Config(password = randomPassword())
+            // 解析成功但密码为空：补随机密码
             loaded.password.isBlank() -> loaded.copy(password = randomPassword())
             else -> loaded
         }
-        if (loaded == null || loaded.password.isBlank() || !file.exists()) {
+        // 只有「首次创建」或「补密码」才落盘；损坏文件不覆盖
+        if ((loaded == null && !fileExists) || loaded?.password?.isBlank() == true) {
             save(config)
         }
         cached = config
@@ -46,7 +53,14 @@ class ConfigStore(private val dir: File) {
 
     @Synchronized
     fun save(config: Config) {
-        writeAtomically(file, json.encodeToString(config).toByteArray(Charsets.UTF_8))
+        // 磁盘满/只读文件系统时 writeAtomically 会抛 IOException。
+        // 捕获不让异常逃逸到调用方（启动路径、admin 提交路径），避免服务崩溃。
+        // 内存 cached 仍更新，下次成功写盘时再持久化。
+        try {
+            writeAtomically(file, json.encodeToString(config).toByteArray(Charsets.UTF_8))
+        } catch (e: java.io.IOException) {
+            android.util.Log.w("ConfigStore", "config save failed (disk full?): ${e.message}")
+        }
         cached = config
     }
 

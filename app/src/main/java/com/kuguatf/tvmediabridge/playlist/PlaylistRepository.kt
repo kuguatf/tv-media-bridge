@@ -45,7 +45,22 @@ class PlaylistRepository(dir: File) {
 
     private fun restore() {
         if (snapshotFile.exists()) {
-            snapshot = runCatching { snapshotFile.readBytes() }.getOrNull()
+            // 资源上限：快照最多 5MB，防损坏或异常放大文件打爆内存
+            snapshot = runCatching {
+                val limit = 5 * 1024 * 1024
+                snapshotFile.inputStream().use { s ->
+                    val buf = ByteArray(4096)
+                    val out = java.io.ByteArrayOutputStream()
+                    var remaining = limit
+                    while (remaining > 0) {
+                        val n = s.read(buf, 0, minOf(buf.size, remaining))
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        remaining -= n
+                    }
+                    out.toByteArray()
+                }
+            }.getOrNull()
         }
         if (metaFile.exists()) {
             runCatching { json.decodeFromString<Meta>(metaFile.readText()) }.getOrNull()?.let { meta ->

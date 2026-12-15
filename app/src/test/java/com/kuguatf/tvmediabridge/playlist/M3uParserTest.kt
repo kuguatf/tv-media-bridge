@@ -91,6 +91,7 @@ class M3uParserTest {
         assertEquals("cctv1", roundTrip.single().tvgId)
         assertEquals("http://logo/c.png", roundTrip.single().tvgLogo)
         assertEquals("央视", roundTrip.single().group)
-        assertEquals("append", roundTrip.single().attrs["catchup"])
+        // M3uWriter 统一覆盖 catchup=none（不支持回看）
+        assertEquals("none", roundTrip.single().attrs["catchup"])
     }
 }

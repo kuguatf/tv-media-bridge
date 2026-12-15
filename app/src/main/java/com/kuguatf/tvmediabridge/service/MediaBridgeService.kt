@@ -1,15 +1,22 @@
 package com.kuguatf.tvmediabridge.service
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import com.kuguatf.tvmediabridge.MainActivity
 import com.kuguatf.tvmediabridge.cloud.QuarkProvider
 import com.kuguatf.tvmediabridge.cloud.WebDavProvider
+import com.kuguatf.tvmediabridge.cloud.yangshipin.YspApi
+import com.kuguatf.tvmediabridge.cloud.yangshipin.YspChannels
+import com.kuguatf.tvmediabridge.cloud.yangshipin.YspEpg
 import com.kuguatf.tvmediabridge.config.Config
 import com.kuguatf.tvmediabridge.config.ConfigStore
 import com.kuguatf.tvmediabridge.config.MountConfig
@@ -52,6 +59,8 @@ class MediaBridgeService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // 强制 Java 走 IPv4：央视频 CDN 不支持 IPv6，否则取票后拉清单会 403
+        System.setProperty("java.net.preferIPv4Stack", "true")
         configStore = ConfigStore(filesDir)
         repository = PlaylistRepository(filesDir)
         aggregator = PlaylistAggregator(UrlFetcher(), repository)
@@ -61,7 +70,16 @@ class MediaBridgeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(NOTIFICATION_ID, buildNotification("正在启动…"))
+        // 某些 ROM 仍会抛 ForegroundServiceStartNotAllowedException（Android 12+），
+        // 包一层避免崩溃，失败时通过 AlarmManager 在 60 秒后重试。
+        runCatching {
+            startForeground(NOTIFICATION_ID, buildNotification("正在启动…"))
+        }.getOrElse { error ->
+            BridgeState.lastMessage = "前台启动被系统拦截：${error.message}，60 秒后重试"
+            scheduleRetry(this)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
 
         val config = configStore.load()
         BridgeState.sourceCount = config.sources.size
@@ -75,6 +93,22 @@ class MediaBridgeService : Service() {
             triggerRefresh()
         }
         return START_STICKY
+    }
+
+    private fun scheduleRetry(context: Context) {
+        val am = context.getSystemService(AlarmManager::class.java) ?: return
+        val pi = PendingIntent.getBroadcast(
+            context,
+            RETRY_REQUEST_CODE,
+            Intent(context, BootReceiver::class.java).setAction(BootReceiver.ACTION_DELAYED_START),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val triggerAt = SystemClock.elapsedRealtime() + RETRY_DELAY_MS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+        } else {
+            am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+        }
     }
 
     override fun onDestroy() {
@@ -130,13 +164,40 @@ class MediaBridgeService : Service() {
             },
             davHandler = davHandler,
             davAuthEnabled = config.webdavAuthEnabled,
-            adminPage = { renderAdminPage(config, mounts) },
+            adminPage = { query -> renderAdminPage(config, mounts, query) },
             saveConfig = { params -> saveConfigFromForm(params) },
         )
 
         try {
             httpServer.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
             server = httpServer
+
+            // 服务启动后算出本机 base URL，重建 Aggregator 让 m3u 输出绝对地址
+            val ip = NetworkAddresses.localIPv4().firstOrNull()
+            if (ip != null) {
+                val baseUrl = "http://$ip:${config.port}"
+                aggregator = PlaylistAggregator(UrlFetcher(), repository, selfBaseUrl = baseUrl)
+                // 立即刷新一次，让 m3u 带上绝对地址
+                triggerRefresh()
+            }
+
+            // 后台预取热门央视频道（CCTV1/5/13），用户切台时直接命中缓存
+            scope.launch {
+                delay(3_000)  // 等服务完全就绪
+                listOf("cctv1", "cctv5", "cctv13").forEach { id ->
+                    YspChannels.byId(id)?.let { ch ->
+                        runCatching { YspApi.requestPlayUrls(ch) }
+                    }
+                    delay(1_000)  // 每秒预取一个，避免瞬间大量请求
+                }
+            }
+
+            // 后台预热 EPG 缓存：首次 /epg.xml 请求不用再等 4s 并发拉取，直接命中 E02 的 1h 缓存
+            scope.launch {
+                delay(5_000)  // 比取票预取晚 2s，错开网络峰值
+                runCatching { YspEpg.generateXmlTv() }
+            }
+
             BridgeState.running = true
             BridgeState.port = config.port
             BridgeState.lastMessage = "服务已启动，端口 ${config.port}"
@@ -191,7 +252,7 @@ class MediaBridgeService : Service() {
     )
 
     /** 渲染管理页（M4）。凭据状态灯：不实时探测（避免阻塞页面），只标配置完整性。 */
-    private fun renderAdminPage(config: Config, mounts: List<Mount>): String {
+    private fun renderAdminPage(config: Config, mounts: List<Mount>, query: String = ""): String {
         val sourceViews = config.sources.map { AdminPage.SourceView(url = it.url, name = it.name) }
         val mountViews = config.mounts.map { mc ->
             AdminPage.MountView(
@@ -199,8 +260,8 @@ class MediaBridgeService : Service() {
                 kind = mc.kind,
                 url = mc.url,
                 username = mc.username,
-                password = mc.password,
-                cookieMasked = maskSecret(mc.cookie),
+                hasPassword = mc.password.isNotEmpty(),
+                hasCookie = mc.cookie.isNotEmpty(),
             )
         }
         // 状态灯：mounts 列表里有对应名 = 配置完整可加载；没有 = 缺关键字段（空 url 或空 cookie）
@@ -224,6 +285,7 @@ class MediaBridgeService : Service() {
             refreshIntervalMinutes = config.refreshIntervalMinutes,
             lastMessage = BridgeState.lastMessage,
             channelCount = repository.channelCount,
+            query = query,
         )
     }
 
@@ -236,31 +298,44 @@ class MediaBridgeService : Service() {
         val autoStart = params.containsKey("autoStartOnBoot")
         val webdavAuth = params.containsKey("webdavAuthEnabled")
 
-        // 订阅源：按 source_url_i 收集非空行
+        // 订阅源：按 source_url_i 收集非空行，保留扩展字段
         val sources = mutableListOf<PlaylistSourceConfig>()
         var i = 0
         while (params.containsKey("source_url_$i")) {
             val url = params["source_url_$i"]?.trim().orEmpty()
             if (url.isNotBlank()) {
-                sources.add(PlaylistSourceConfig(url = url, name = params["source_name_$i"]?.trim().orEmpty()))
+                // 找到同 URL 的旧配置，保留扩展字段
+                val old = current.sources.firstOrNull { it.url == url }
+                sources.add(PlaylistSourceConfig(
+                    url = url,
+                    name = params["source_name_$i"]?.trim().orEmpty(),
+                    relay = old?.relay ?: false,
+                    userAgent = old?.userAgent,
+                    referer = old?.referer,
+                ))
             }
             i++
         }
 
-        // 挂载点：按 mount_name_i 收集
+        // 挂载点：按 mount_name_i 收集，密码/Cookie 留空则保留原值
         val mounts = mutableListOf<MountConfig>()
         i = 0
         while (params.containsKey("mount_name_$i")) {
             val name = params["mount_name_$i"]?.trim().orEmpty()
             if (name.isNotBlank()) {
+                val old = current.mounts.firstOrNull { it.name == name }
+                val newPass = params["mount_pass_$i"]?.trim().orEmpty()
+                val newCookie = params["mount_cookie_$i"]?.trim().orEmpty()
                 mounts.add(
                     MountConfig(
                         name = name,
                         kind = params["mount_kind_$i"] ?: "webdav",
                         url = params["mount_url_$i"]?.trim().orEmpty(),
                         username = params["mount_user_$i"]?.trim().orEmpty(),
-                        password = params["mount_pass_$i"].orEmpty(), // 不脱敏回显的原样存
-                        cookie = params["mount_cookie_$i"]?.trim().orEmpty(),
+                        password = if (newPass.isNotEmpty()) newPass else (old?.password ?: ""),
+                        cookie = if (newCookie.isNotEmpty()) newCookie else (old?.cookie ?: ""),
+                        rootRef = old?.rootRef ?: "0",
+                        forceProxy = old?.forceProxy ?: false,
                     )
                 )
             }
@@ -321,5 +396,7 @@ class MediaBridgeService : Service() {
 
         private const val CHANNEL_ID = "bridge"
         private const val NOTIFICATION_ID = 1001
+        private const val RETRY_REQUEST_CODE = 2002
+        private const val RETRY_DELAY_MS = 60_000L
     }
 }

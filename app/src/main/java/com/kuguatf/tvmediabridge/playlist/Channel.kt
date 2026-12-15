@@ -9,6 +9,7 @@ data class Channel(
     val url: String,
     val group: String? = null,
     val tvgId: String? = null,
+    val tvgName: String? = null,
     val tvgLogo: String? = null,
     val attrs: Map<String, String> = emptyMap(),
     val source: String = "",
